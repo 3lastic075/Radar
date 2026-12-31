@@ -1,0 +1,200 @@
+name: Crear APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/apk.yml']
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Crear proyecto
+        run: |
+          npm init -y
+          npm install @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          mkdir www
+          cat > www/index.html <<'EOF'
+          <!doctype html>
+          <html lang="es">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Radar</title>
+          <style>
+            body{margin:0;padding:40px 16px;font-family:sans-serif;background:#0d2b33;color:#eaf6f3}
+            button{width:100%;padding:16px;font-size:18px;border:0;border-radius:8px;background:#7fe0c3;color:#0d2b33}
+            button:disabled{opacity:.5}
+            li{display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #2b525c;word-break:break-all}
+            ul{list-style:none;padding:0}
+            small{display:block;color:#9fc3bd}
+          </style>
+          </head>
+          <body>
+          <h1>Radar</h1>
+          <button id="b">Buscar</button>
+          <p id="estado">Activa Wi-Fi, Bluetooth y ubicación.</p>
+          <h2>Redes Wi-Fi</h2><ul id="wifi"></ul>
+          <h2>Bluetooth</h2><ul id="bt"></ul>
+          <script>
+          const $ = id => document.getElementById(id);
+          function pintar(id, lista) {
+            $(id).textContent = '';
+            if (!lista.length) $(id).textContent = 'No se ha encontrado nada.';
+            lista.sort((a, b) => b.senal - a.senal).forEach(d => {
+              const li = document.createElement('li');
+              const n = document.createElement('div');
+              const s = document.createElement('small');
+              n.textContent = d.nombre || 'Sin nombre';
+              s.textContent = d.mac;
+              n.appendChild(s);
+              const r = document.createElement('span');
+              r.textContent = d.senal + ' dBm';
+              li.append(n, r);
+              $(id).appendChild(li);
+            });
+          }
+          $('b').onclick = async () => {
+            $('b').disabled = true;
+            $('estado').textContent = 'Buscando (8 segundos)...';
+            try {
+              const res = await Capacitor.nativePromise('Scanner', 'scan', {});
+              pintar('wifi', res.wifi);
+              pintar('bt', res.bt);
+              $('estado').textContent = res.aviso || 'Listo. Cuanto más cerca de 0, más fuerte la señal.';
+            } catch (e) {
+              $('estado').textContent = e.message;
+            }
+            $('b').disabled = false;
+          };
+          </script>
+          </body>
+          </html>
+          EOF
+          npx cap init Radar com.example.radar --web-dir www
+          npx cap add android
+
+          DIR=android/app/src/main/java/com/example/radar
+          cat > $DIR/MainActivity.java <<'EOF'
+          package com.example.radar;
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle state) {
+                  registerPlugin(ScannerPlugin.class);
+                  super.onCreate(state);
+              }
+          }
+          EOF
+          cat > $DIR/ScannerPlugin.java <<'EOF'
+          package com.example.radar;
+
+          import android.Manifest;
+          import android.bluetooth.*;
+          import android.bluetooth.le.*;
+          import android.content.Context;
+          import android.net.wifi.WifiManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import com.getcapacitor.*;
+          import com.getcapacitor.annotation.*;
+          import java.util.*;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          @CapacitorPlugin(name = "Scanner", permissions = {
+              @Permission(alias = "ubicacion", strings = {
+                  Manifest.permission.ACCESS_FINE_LOCATION,
+                  Manifest.permission.ACCESS_COARSE_LOCATION }),
+              @Permission(alias = "bluetooth", strings = { "android.permission.BLUETOOTH_SCAN" })
+          })
+          public class ScannerPlugin extends Plugin {
+
+              private boolean permitido() {
+                  return getPermissionState("ubicacion") == PermissionState.GRANTED
+                      && (Build.VERSION.SDK_INT < 31
+                          || getPermissionState("bluetooth") == PermissionState.GRANTED);
+              }
+
+              @PluginMethod
+              public void scan(PluginCall call) {
+                  if (permitido()) { buscar(call); return; }
+                  String[] alias = Build.VERSION.SDK_INT < 31
+                      ? new String[] { "ubicacion" }
+                      : new String[] { "ubicacion", "bluetooth" };
+                  requestPermissionForAliases(alias, call, "respuesta");
+              }
+
+              @PermissionCallback
+              private void respuesta(PluginCall call) {
+                  if (permitido()) buscar(call);
+                  else call.reject("Faltan permisos. Concede ubicación precisa y dispositivos cercanos en Ajustes.");
+              }
+
+              private void buscar(PluginCall call) {
+                  Context c = getContext();
+                  WifiManager wifi = (WifiManager) c.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                  BluetoothAdapter bt = ((BluetoothManager) c.getSystemService(Context.BLUETOOTH_SERVICE)).getAdapter();
+                  Map<String, JSObject> vistos = new ConcurrentHashMap<>();
+                  ScanCallback cb = new ScanCallback() {
+                      @Override
+                      public void onScanResult(int tipo, ScanResult r) {
+                          String mac = r.getDevice().getAddress();
+                          String nombre = r.getScanRecord() == null ? null : r.getScanRecord().getDeviceName();
+                          vistos.put(mac, dato(nombre, mac, r.getRssi()));
+                      }
+                  };
+                  BluetoothLeScanner le = bt != null && bt.isEnabled() ? bt.getBluetoothLeScanner() : null;
+                  if (le != null) le.startScan(cb);
+                  boolean nuevo = wifi.startScan();
+
+                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                      try {
+                          if (le != null && bt.isEnabled()) le.stopScan(cb);
+                          JSArray redes = new JSArray();
+                          for (android.net.wifi.ScanResult r : wifi.getScanResults())
+                              redes.put(dato(r.SSID, r.BSSID, r.level));
+                          JSArray cercanos = new JSArray();
+                          for (JSObject o : vistos.values()) cercanos.put(o);
+                          JSObject res = new JSObject();
+                          res.put("wifi", redes);
+                          res.put("bt", cercanos);
+                          if (le == null) res.put("aviso", "El Bluetooth está apagado.");
+                          else if (!nuevo) res.put("aviso", "Android ha limitado el escaneo Wi-Fi; la lista puede ser antigua.");
+                          call.resolve(res);
+                      } catch (SecurityException e) {
+                          call.reject("Android ha denegado el acceso.");
+                      }
+                  }, 8000);
+              }
+
+              private JSObject dato(String nombre, String mac, int senal) {
+                  JSObject o = new JSObject();
+                  o.put("nombre", nombre);
+                  o.put("mac", mac);
+                  o.put("senal", senal);
+                  return o;
+              }
+          }
+          EOF
+          M=android/app/src/main/AndroidManifest.xml
+          for P in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION ACCESS_WIFI_STATE CHANGE_WIFI_STATE BLUETOOTH BLUETOOTH_ADMIN BLUETOOTH_SCAN; do
+            sed -i "s|</manifest>|<uses-permission android:name=\"android.permission.$P\" />\n</manifest>|" $M
+          done
+      - name: Compilar
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radar-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
